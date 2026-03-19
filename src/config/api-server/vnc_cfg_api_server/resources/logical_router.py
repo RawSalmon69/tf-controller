@@ -139,6 +139,42 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
 
         return None
 
+    @staticmethod
+    def _is_lr_vxlan_owner(fq_name_str):
+        """Check if a ZK fq_name belongs to an LR internal VN.
+
+        Returns True if the fq_name contains the LR internal VN marker,
+        meaning the VNI is owned by another Logical Router (not a regular
+        Virtual Network). Used to allow LR-to-LR VNI sharing for HA/ECMP
+        EVPN Type 5 topologies where multiple LRs must share the same
+        L3VNI to form a single routing domain with redundant paths.
+        """
+        if fq_name_str is None:
+            return False
+        return '__contrail_lr_internal_vn_' in fq_name_str
+
+    @classmethod
+    def _other_lrs_using_vxlan(cls, db_conn, vxlan_id, exclude_uuid=None):
+        """Check if any other vxlan-routing LRs use the given VXLAN ID.
+
+        Returns the first matching LR dict, or None if no other LR
+        shares this VNI.
+        """
+        ok, lr_list, _ = db_conn.dbe_list(
+            'logical_router',
+            field_names=['vxlan_network_identifier',
+                         'logical_router_type',
+                         'fq_name'])
+        if not ok:
+            return None
+        for lr in lr_list:
+            if exclude_uuid and lr.get('uuid') == exclude_uuid:
+                continue
+            if (lr.get('vxlan_network_identifier') == str(vxlan_id) and
+                    lr.get('logical_router_type') == 'vxlan-routing'):
+                return lr
+        return None
+
     @classmethod
     def _ensure_lr_dci_association(cls, lr):
         # if no DCI refs, no need to validate LR - Fabric relationship
@@ -257,9 +293,17 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
                 # zookeeper only if the resource hasn't been reserved already
                 cls.vnc_zk_client.alloc_vxlan_id(vxlan_fq_name, int(vxlan_id))
             except ResourceExistsError:
-                msg = ("Cannot set VXLAN_ID: %s, it has already been set"
-                       % vxlan_id)
-                return False, (400, msg)
+                # Check if the existing owner is another LR's internal VN.
+                # If so, allow sharing — this supports HA/ECMP EVPN Type 5
+                # topologies where multiple LRs must share the same L3VNI
+                # to form a single routing domain with redundant paths.
+                existing_owner = cls.vnc_zk_client.get_vn_from_id(
+                    int(vxlan_id))
+                if not cls._is_lr_vxlan_owner(existing_owner):
+                    msg = ("Cannot set VXLAN_ID: %s, it has already been set"
+                           % vxlan_id)
+                    return False, (400, msg)
+                # else: another LR owns this VNI — allow for HA/ECMP
 
             def undo_vxlan_id():
                 cls.vnc_zk_client.free_vxlan_id(int(vxlan_id), vxlan_fq_name)
@@ -340,9 +384,13 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
                         int(new_vxlan_id))
                     if new_vxlan_fq_name_in_db is not None:
                         if new_vxlan_fq_name_in_db != vxlan_fq_name:
-                            msg = ("Cannot set VXLAN_ID: %s, it has already "
-                                   "been set" % new_vxlan_id)
-                            return False, (400, msg)
+                            # Allow if the existing owner is another LR
+                            # (HA/ECMP EVPN Type 5 requires shared L3VNI)
+                            if not cls._is_lr_vxlan_owner(
+                                    new_vxlan_fq_name_in_db):
+                                msg = ("Cannot set VXLAN_ID: %s, it has "
+                                       "already been set" % new_vxlan_id)
+                                return False, (400, msg)
 
                     # Second, set the new_vxlan_id in Zookeeper.
                     cls.vnc_zk_client.alloc_vxlan_id(vxlan_fq_name,
@@ -354,15 +402,36 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
                     get_context().push_undo(undo_alloc)
 
                 # Third, check if old_vxlan_id is not None, if so, delete it
-                # from Zookeeper
+                # from Zookeeper — but only if no other LR shares it
                 if old_vxlan_id is not None:
-                    cls.vnc_zk_client.free_vxlan_id(int(old_vxlan_id),
-                                                    vxlan_fq_name)
+                    other_lr = cls._other_lrs_using_vxlan(
+                        db_conn, old_vxlan_id, exclude_uuid=id)
+                    if other_lr is None:
+                        # No other LR uses old VNI — safe to free
+                        cls.vnc_zk_client.free_vxlan_id(int(old_vxlan_id),
+                                                        vxlan_fq_name)
 
-                    def undo_free():
+                        def undo_free():
+                            cls.vnc_zk_client.alloc_vxlan_id(
+                                vxlan_fq_name, int(old_vxlan_id))
+                        get_context().push_undo(undo_free)
+                    else:
+                        # Another LR shares the old VNI — transfer ZK
+                        # ownership to the surviving LR before freeing
+                        cls.vnc_zk_client.free_vxlan_id(int(old_vxlan_id),
+                                                        vxlan_fq_name)
+                        surviving_fq_name = '%s:%s_vxlan' % (
+                            ':'.join(other_lr['fq_name'][:-1]),
+                            get_lr_internal_vn_name(other_lr['uuid']))
                         cls.vnc_zk_client.alloc_vxlan_id(
-                            vxlan_fq_name, int(old_vxlan_id))
-                    get_context().push_undo(undo_free)
+                            surviving_fq_name, int(old_vxlan_id))
+
+                        def undo_free():
+                            cls.vnc_zk_client.free_vxlan_id(
+                                int(old_vxlan_id), surviving_fq_name)
+                            cls.vnc_zk_client.alloc_vxlan_id(
+                                vxlan_fq_name, int(old_vxlan_id))
+                        get_context().push_undo(undo_free)
 
         # Check if type of all associated BGP VPN are 'l3'
         ok, result = cls.server.get_resource_class(
@@ -533,6 +602,28 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
                              [get_lr_internal_vn_name(obj_dict['uuid'])])
             vn_int_uuid = db_conn.fq_name_to_uuid('virtual_network',
                                                   vn_int_fqname)
+
+            # Before deleting the internal VN (which cascades to
+            # free_vxlan_id), check if another LR shares this VNI.
+            # If so, transfer ZK ownership to the surviving LR so
+            # the VNI doesn't get freed when our internal VN is deleted.
+            vxlan_id = cls._check_vxlan_id_in_lr(obj_dict)
+            if vxlan_id is not None:
+                other_lr = cls._other_lrs_using_vxlan(
+                    db_conn, vxlan_id, exclude_uuid=obj_dict['uuid'])
+                if other_lr is not None:
+                    # Transfer ZK ownership to the surviving LR.
+                    our_vxlan_fq_name = ':'.join(vn_int_fqname) + '_vxlan'
+                    cls.vnc_zk_client.free_vxlan_id(
+                        int(vxlan_id), our_vxlan_fq_name)
+                    surviving_fq_name = '%s:%s_vxlan' % (
+                        ':'.join(other_lr['fq_name'][:-1]),
+                        get_lr_internal_vn_name(other_lr['uuid']))
+                    cls.vnc_zk_client.alloc_vxlan_id(
+                        surviving_fq_name, int(vxlan_id))
+                    # Now when the internal VN delete cascades to
+                    # free_vxlan_id, the fq_name won't match the ZK
+                    # node's value, so the free will be a no-op.
 
             api_server = cls.server
             try:
