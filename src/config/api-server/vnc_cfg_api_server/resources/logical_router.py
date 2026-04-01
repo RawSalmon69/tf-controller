@@ -600,8 +600,14 @@ class LogicalRouterServer(ResourceMixin, LogicalRouter):
         if logical_router_type == 'vxlan-routing':
             vn_int_fqname = (obj_dict['fq_name'][:-1] +
                              [get_lr_internal_vn_name(obj_dict['uuid'])])
-            vn_int_uuid = db_conn.fq_name_to_uuid('virtual_network',
-                                                  vn_int_fqname)
+            try:
+                vn_int_uuid = db_conn.fq_name_to_uuid('virtual_network',
+                                                      vn_int_fqname)
+            except NoIdError:
+                # Internal VN may not exist if post_dbe_create failed
+                # (e.g. VNI already allocated to another LR's internal VN).
+                # Skip VN cleanup — just let the LR be deleted.
+                return True, '', None
 
             # Before deleting the internal VN (which cascades to
             # free_vxlan_id), check if another LR shares this VNI.

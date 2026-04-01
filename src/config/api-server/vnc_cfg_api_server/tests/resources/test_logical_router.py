@@ -27,6 +27,7 @@ from vnc_api.gen.resource_xsd import IpamType
 from vnc_api.gen.resource_xsd import RouteTableType
 from vnc_api.gen.resource_xsd import RouteType
 from vnc_api.gen.resource_xsd import SubnetType
+from vnc_api.gen.resource_xsd import VirtualNetworkType
 from vnc_api.gen.resource_xsd import VnSubnetsType
 
 from vnc_cfg_api_server.tests import test_case
@@ -521,6 +522,114 @@ class TestLogicalRouter(test_case.ApiServerTestCase):
                          mock_zk.get_vn_from_id(int(vxlan_id)))
         self._vnc_lib.logical_router_delete(id=lr_uuid)
 
+    def test_vxlan_shared_across_lrs(self):
+        """Two LRs created with the same VNI should both succeed."""
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        # Create LR1 with VNI 5006
+        lr1 = LogicalRouter('router-shared-v4-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5006')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        # Create LR2 with the same VNI 5006 — should succeed
+        lr2 = LogicalRouter('router-shared-v4-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5006')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        # Read back both and verify VNI
+        lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
+        self.assertEqual(lr1_read.get_vxlan_network_identifier(), '5006')
+
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5006')
+
+        # Verify ZK: VNI 5006 is allocated
+        self.assertIsNotNone(mock_zk.get_vn_from_id(5006))
+
+        # cleanup
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+    def test_vxlan_deletion_transfers_ownership(self):
+        """Deleting one LR transfers ZK VNI ownership to the surviving LR.
+
+        After the last LR sharing the VNI is deleted, the VNI is freed.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        # Create LR1 with VNI 5020
+        lr1 = LogicalRouter('router-delxfer-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5020')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        # Create LR2 with the same VNI 5020
+        lr2 = LogicalRouter('router-delxfer-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5020')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        # Delete LR1
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+        # ZK VNI should still be held (not freed)
+        self.assertIsNotNone(mock_zk.get_vn_from_id(5020))
+
+        # ZK owner should now be LR2's internal VN
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+        int_vn_fqname_lr2 = ['default-domain', 'default-project',
+                             int_vn_name_lr2]
+        self.assertIn(int_vn_name_lr2, mock_zk.get_vn_from_id(5020))
+
+        # LR2 should still be readable with VNI 5020
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5020')
+
+        # Delete LR2 (last LR with this VNI)
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+
+        # VNI should now be freed — no longer owned by LR2
+        self.assertNotEqual(':'.join(int_vn_fqname_lr2) + "_vxlan",
+                            mock_zk.get_vn_from_id(5020))
+
+    def test_vxlan_vn_lr_collision_still_blocked(self):
+        """A VN trying to claim a VNI already used by an LR gets BadRequest.
+
+        Even though LR-to-LR VNI sharing is allowed, VN-to-LR collision
+        is still rejected because VN fq_names don't carry the LR marker.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+
+        # Create LR with VNI 5010
+        lr = LogicalRouter('router-collision-%s' % self.id(), project)
+        lr.set_vxlan_network_identifier('5010')
+        lr.set_logical_router_type('vxlan-routing')
+        lr_uuid = self._vnc_lib.logical_router_create(lr)
+
+        # Create a VN with the same VNI — should fail
+        vn = VirtualNetwork('%s-collision-vn' % self.id(), project)
+        vn.set_virtual_network_properties(
+            VirtualNetworkType(vxlan_network_identifier=5010))
+
+        with ExpectedException(BadRequest):
+            self._vnc_lib.virtual_network_create(vn)
+
+        # cleanup
+        self._vnc_lib.logical_router_delete(id=lr_uuid)
+
     def test_vxlan_update_for_lr(self):
         project = self._vnc_lib.project_read(fq_name=['default-domain',
                                                       'default-project'])
@@ -551,47 +660,257 @@ class TestLogicalRouter(test_case.ApiServerTestCase):
 
         self._vnc_lib.logical_router_delete(id=lr_uuid)
 
-    def test_vxlan_update_failure_for_lr(self):
+    def test_vxlan_update_shared_across_lrs(self):
+        """LR2 updating its VNI to match LR1's should succeed (LR-LR sharing).
+
+        Replaces the old test_vxlan_update_failure_for_lr which expected
+        BadRequest. Under the new behavior, LR-to-LR VNI sharing is allowed.
+        """
         project = self._vnc_lib.project_read(fq_name=['default-domain',
                                                       'default-project'])
         project.set_vxlan_routing(True)
         self._vnc_lib.project_update(project)
         mock_zk = self._api_server._db_conn._zk_db
 
-        # Create Logical Router
+        # Create LR1 with VNI 5003
         lr1 = LogicalRouter('router-test-v4-%s' % self.id(), project)
         lr1.set_vxlan_network_identifier('5003')
         lr1.set_logical_router_type('vxlan-routing')
         lr1_uuid = self._vnc_lib.logical_router_create(lr1)
         lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
-        vxlan_id1 = lr1_read.get_vxlan_network_identifier()
-        self.assertEqual(vxlan_id1, '5003')
+        self.assertEqual(lr1_read.get_vxlan_network_identifier(), '5003')
 
+        # Create LR2 with VNI 5004
         lr2 = LogicalRouter('router-test-v4-%s-2' % self.id(), project)
         lr2.set_vxlan_network_identifier('5004')
         lr2.set_logical_router_type('vxlan-routing')
         lr2_uuid = self._vnc_lib.logical_router_create(lr2)
         lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
-        vxlan_id2 = lr2_read.get_vxlan_network_identifier()
-        self.assertEqual(vxlan_id2, '5004')
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5004')
 
+        # Update LR2 to VNI 5003 — should succeed (LR-LR sharing)
         lr2.set_vxlan_network_identifier('5003')
+        self._vnc_lib.logical_router_update(lr2)
 
-        with ExpectedException(BadRequest):
-            self._vnc_lib.logical_router_update(lr2)
+        # Read back LR2 and verify VNI updated
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5003')
 
-        lr_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
-        vxlan_id = lr_read.get_vxlan_network_identifier()
-        self.assertEqual(vxlan_id, '5004')
+        # Verify ZK: VNI 5003 is still allocated
+        self.assertIsNotNone(mock_zk.get_vn_from_id(5003))
 
-        int_vn_name = get_lr_internal_vn_name(lr2_uuid)
-        int_vn_fqname = ['default-domain', 'default-project', int_vn_name]
+        # Verify ZK: VNI 5004 is freed (no other LR uses it)
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+        int_vn_fqname_lr2 = ['default-domain', 'default-project',
+                             int_vn_name_lr2]
+        self.assertNotEqual(':'.join(int_vn_fqname_lr2) + "_vxlan",
+                            mock_zk.get_vn_from_id(5004))
 
-        self.assertEqual(':'.join(int_vn_fqname) + "_vxlan",
-                         mock_zk.get_vn_from_id(int(vxlan_id)))
-
-        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+        # cleanup
         self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+    def test_vxlan_three_lrs_shared(self):
+        """Three LRs sharing the same VNI — VNI survives until last deleted.
+
+        Exercises the _other_lrs_using_vxlan scan with 3+ LRs sharing a
+        single VNI. After deleting LRs one-by-one, the VNI must stay
+        allocated until the very last sharer is removed.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        # Create LR-1, LR-2, LR-3 all with VNI 5030
+        lr1 = LogicalRouter('router-3share-%s-1' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5030')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        lr2 = LogicalRouter('router-3share-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5030')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        lr3 = LogicalRouter('router-3share-%s-3' % self.id(), project)
+        lr3.set_vxlan_network_identifier('5030')
+        lr3.set_logical_router_type('vxlan-routing')
+        lr3_uuid = self._vnc_lib.logical_router_create(lr3)
+
+        # Verify all three read back VNI 5030
+        for lr_uuid in (lr1_uuid, lr2_uuid, lr3_uuid):
+            lr_read = self._vnc_lib.logical_router_read(id=lr_uuid)
+            self.assertEqual(lr_read.get_vxlan_network_identifier(), '5030')
+
+        # VNI 5030 should be allocated in ZK
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5030),
+            "VNI 5030 should be allocated after creating 3 LRs")
+
+        # Delete LR-1 — VNI 5030 should survive (LR-2 and LR-3 still use it)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5030),
+            "VNI 5030 should still be allocated after deleting LR-1")
+
+        # Delete LR-2 — VNI 5030 should survive (LR-3 still uses it)
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5030),
+            "VNI 5030 should still be allocated after deleting LR-2")
+
+        # After deleting LR-2, ZK owner should be LR-3's internal VN
+        int_vn_name_lr3 = get_lr_internal_vn_name(lr3_uuid)
+        self.assertIn(
+            int_vn_name_lr3, mock_zk.get_vn_from_id(5030),
+            "VNI 5030 owner should be LR-3 after LR-1 and LR-2 deleted")
+
+        # Delete LR-3 (last sharer) — VNI 5030 should be freed
+        int_vn_fqname_lr3 = ['default-domain', 'default-project',
+                             int_vn_name_lr3]
+        self._vnc_lib.logical_router_delete(id=lr3_uuid)
+        self.assertNotEqual(
+            ':'.join(int_vn_fqname_lr3) + "_vxlan",
+            mock_zk.get_vn_from_id(5030),
+            "VNI 5030 should be freed after last LR deleted")
+
+    def test_vxlan_update_away_from_shared(self):
+        """Updating one LR away from a shared VNI keeps old VNI for survivor.
+
+        LR-1 and LR-2 share VNI 5040. LR-1 updates to VNI 5041.
+        VNI 5040 must stay allocated for LR-2, and VNI 5041 must be
+        allocated for LR-1.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        # Create LR-1 and LR-2 both with VNI 5040
+        lr1 = LogicalRouter('router-updaway-%s-1' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5040')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        lr2 = LogicalRouter('router-updaway-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5040')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        # Both should read back VNI 5040
+        lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
+        self.assertEqual(lr1_read.get_vxlan_network_identifier(), '5040')
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5040')
+
+        # Update LR-1 to VNI 5041
+        lr1.set_vxlan_network_identifier('5041')
+        self._vnc_lib.logical_router_update(lr1)
+
+        # LR-1 should now have VNI 5041
+        lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
+        self.assertEqual(lr1_read.get_vxlan_network_identifier(), '5041')
+
+        # LR-2 should still have VNI 5040
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5040')
+
+        # VNI 5040 should still be allocated (LR-2 uses it)
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5040),
+            "VNI 5040 should still be allocated — LR-2 still uses it")
+
+        # ZK owner of VNI 5040 should be LR-2's internal VN
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+        self.assertIn(
+            int_vn_name_lr2, mock_zk.get_vn_from_id(5040),
+            "VNI 5040 ZK owner should be LR-2 after LR-1 updated away")
+
+        # VNI 5041 should be allocated (LR-1 uses it)
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5041),
+            "VNI 5041 should be allocated — LR-1 now uses it")
+
+        # ZK owner of VNI 5041 should be LR-1's internal VN
+        int_vn_name_lr1 = get_lr_internal_vn_name(lr1_uuid)
+        self.assertIn(
+            int_vn_name_lr1, mock_zk.get_vn_from_id(5041),
+            "VNI 5041 ZK owner should be LR-1 after update")
+
+        # cleanup — delete LR-2 then LR-1
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+    def test_vxlan_cross_project_sharing(self):
+        """Two LRs in different projects can share the same VNI.
+
+        Tests that the global dbe_list scan in _other_lrs_using_vxlan
+        works across project boundaries.
+        """
+        # Create two projects under default-domain
+        domain = self._vnc_lib.domain_read(fq_name=['default-domain'])
+
+        proj_a = Project('proj-cross-a-%s' % self.id(), domain)
+        proj_a.set_vxlan_routing(True)
+        self._vnc_lib.project_create(proj_a)
+
+        proj_b = Project('proj-cross-b-%s' % self.id(), domain)
+        proj_b.set_vxlan_routing(True)
+        self._vnc_lib.project_create(proj_b)
+
+        mock_zk = self._api_server._db_conn._zk_db
+
+        # Create LR-A in proj-cross-a with VNI 5050
+        lr_a = LogicalRouter('router-cross-a-%s' % self.id(), proj_a)
+        lr_a.set_vxlan_network_identifier('5050')
+        lr_a.set_logical_router_type('vxlan-routing')
+        lr_a_uuid = self._vnc_lib.logical_router_create(lr_a)
+
+        # Create LR-B in proj-cross-b with VNI 5050 — should succeed
+        lr_b = LogicalRouter('router-cross-b-%s' % self.id(), proj_b)
+        lr_b.set_vxlan_network_identifier('5050')
+        lr_b.set_logical_router_type('vxlan-routing')
+        lr_b_uuid = self._vnc_lib.logical_router_create(lr_b)
+
+        # Both should read back VNI 5050
+        lr_a_read = self._vnc_lib.logical_router_read(id=lr_a_uuid)
+        self.assertEqual(lr_a_read.get_vxlan_network_identifier(), '5050')
+        lr_b_read = self._vnc_lib.logical_router_read(id=lr_b_uuid)
+        self.assertEqual(lr_b_read.get_vxlan_network_identifier(), '5050')
+
+        # VNI 5050 should be allocated
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5050),
+            "VNI 5050 should be allocated with cross-project LRs")
+
+        # Delete LR-A — VNI 5050 should survive (LR-B still uses it)
+        self._vnc_lib.logical_router_delete(id=lr_a_uuid)
+        self.assertIsNotNone(
+            mock_zk.get_vn_from_id(5050),
+            "VNI 5050 should still be allocated after deleting LR-A")
+
+        # ZK owner should now be LR-B's internal VN
+        int_vn_name_lr_b = get_lr_internal_vn_name(lr_b_uuid)
+        proj_b_name = proj_b.get_fq_name()[1]
+        int_vn_fqname_lr_b = ['default-domain', proj_b_name,
+                              int_vn_name_lr_b]
+        self.assertIn(
+            int_vn_name_lr_b, mock_zk.get_vn_from_id(5050),
+            "VNI 5050 ZK owner should be LR-B after LR-A deleted")
+
+        # Delete LR-B (last sharer) — VNI 5050 should be freed
+        self._vnc_lib.logical_router_delete(id=lr_b_uuid)
+        self.assertNotEqual(
+            ':'.join(int_vn_fqname_lr_b) + "_vxlan",
+            mock_zk.get_vn_from_id(5050),
+            "VNI 5050 should be freed after last LR deleted")
+
+        # cleanup projects
+        self._vnc_lib.project_delete(id=proj_a.uuid)
+        self._vnc_lib.project_delete(id=proj_b.uuid)
 
     def test_vxlan_deallocate_for_lr(self):
         project = self._vnc_lib.project_read(fq_name=['default-domain',
@@ -706,3 +1025,215 @@ class TestLogicalRouter(test_case.ApiServerTestCase):
         # Deleting directly from api-server as api server
         # will not allow deletion
         self._vnc_lib.logical_router_delete(id=lr.uuid)
+
+    def test_shared_vni_both_lrs_get_own_internal_vn(self):
+        """Both LRs sharing a VNI must each have their own internal VN.
+
+        This is the HA/ECMP requirement — each LR is independent with
+        its own VXLAN wiring, sharing only the VNI for the same L3
+        routing domain.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+
+        # Create LR1 with VNI 5040
+        lr1 = LogicalRouter('router-dualvn-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5040')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        # Create LR2 with the same VNI 5040
+        lr2 = LogicalRouter('router-dualvn-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5040')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        # Both LRs should have their own internal VN
+        int_vn_name_lr1 = get_lr_internal_vn_name(lr1_uuid)
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+
+        # Internal VN names must be different (based on LR UUID)
+        self.assertNotEqual(int_vn_name_lr1, int_vn_name_lr2)
+
+        # Both internal VNs must exist in the DB
+        int_vn_fqname_lr1 = ['default-domain', 'default-project',
+                             int_vn_name_lr1]
+        int_vn_fqname_lr2 = ['default-domain', 'default-project',
+                             int_vn_name_lr2]
+
+        # Read both — should not raise NoIdError
+        vn1_uuid = self._vnc_lib.fq_name_to_id(
+            'virtual-network', int_vn_fqname_lr1)
+        vn2_uuid = self._vnc_lib.fq_name_to_id(
+            'virtual-network', int_vn_fqname_lr2)
+        self.assertIsNotNone(vn1_uuid)
+        self.assertIsNotNone(vn2_uuid)
+        self.assertNotEqual(vn1_uuid, vn2_uuid)
+
+        # Both LRs should have a virtual_network_ref to their own internal VN
+        lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+
+        lr1_vn_refs = {ref['uuid'] for ref in
+                       lr1_read.get_virtual_network_refs() or []}
+        lr2_vn_refs = {ref['uuid'] for ref in
+                       lr2_read.get_virtual_network_refs() or []}
+        self.assertIn(vn1_uuid, lr1_vn_refs)
+        self.assertIn(vn2_uuid, lr2_vn_refs)
+
+        # Cleanup
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+    def test_shared_vni_delete_non_owner_preserves_other(self):
+        """Deleting the non-ZK-owner LR cleans up its VN, leaves other intact.
+
+        LR1 creates first -> owns ZK entry. LR2 creates second -> has its
+        own internal VN but doesn't own the ZK slot. Deleting LR2 should
+        remove LR2's internal VN without affecting LR1's VN or the ZK entry.
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        lr1 = LogicalRouter('router-delnonown-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5041')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        lr2 = LogicalRouter('router-delnonown-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5041')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        int_vn_name_lr1 = get_lr_internal_vn_name(lr1_uuid)
+        int_vn_fqname_lr1 = ['default-domain', 'default-project',
+                             int_vn_name_lr1]
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+
+        # ZK should be owned by LR1's internal VN
+        zk_owner = mock_zk.get_vn_from_id(5041)
+        self.assertIn(int_vn_name_lr1, zk_owner)
+
+        # Delete LR2 (non-ZK-owner)
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+
+        # LR1's internal VN should still exist
+        vn1_uuid = self._vnc_lib.fq_name_to_id(
+            'virtual-network', int_vn_fqname_lr1)
+        self.assertIsNotNone(vn1_uuid)
+
+        # LR2's internal VN should be gone
+        with ExpectedException(NoIdError):
+            self._vnc_lib.fq_name_to_id(
+                'virtual-network',
+                ['default-domain', 'default-project', int_vn_name_lr2])
+
+        # ZK should still be owned by LR1
+        zk_owner_after = mock_zk.get_vn_from_id(5041)
+        self.assertIn(int_vn_name_lr1, zk_owner_after)
+
+        # LR1 should still be functional
+        lr1_read = self._vnc_lib.logical_router_read(id=lr1_uuid)
+        self.assertEqual(lr1_read.get_vxlan_network_identifier(), '5041')
+
+        # Cleanup
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+    def test_shared_vni_delete_owner_transfers_to_other_vn(self):
+        """Deleting the ZK-owner LR transfers ownership to the other LR's VN.
+
+        LR1 owns ZK. Delete LR1 -> ZK ownership should transfer to LR2's
+        internal VN (not just to LR2 abstractly -- to LR2's actual VN
+        fq_name in ZK).
+        """
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        lr1 = LogicalRouter('router-delown-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5042')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        lr2 = LogicalRouter('router-delown-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5042')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+        int_vn_fqname_lr2 = ['default-domain', 'default-project',
+                             int_vn_name_lr2]
+
+        # Delete LR1 (ZK owner)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+        # ZK should now be owned by LR2's internal VN
+        zk_owner = mock_zk.get_vn_from_id(5042)
+        self.assertIsNotNone(zk_owner,
+                             "VNI 5042 should still be allocated after "
+                             "deleting one of two sharing LRs")
+        self.assertIn(int_vn_name_lr2, zk_owner)
+
+        # LR2's internal VN should still exist
+        vn2_uuid = self._vnc_lib.fq_name_to_id(
+            'virtual-network', int_vn_fqname_lr2)
+        self.assertIsNotNone(vn2_uuid)
+
+        # LR2 should be fully readable
+        lr2_read = self._vnc_lib.logical_router_read(id=lr2_uuid)
+        self.assertEqual(lr2_read.get_vxlan_network_identifier(), '5042')
+
+        # Cleanup — delete LR2 (now the sole owner)
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+
+        # VNI should be freed
+        self.assertNotEqual(':'.join(int_vn_fqname_lr2) + '_vxlan',
+                            mock_zk.get_vn_from_id(5042))
+
+    def test_shared_vni_delete_both_cleans_up(self):
+        """Deleting both LRs sharing a VNI frees the VNI completely."""
+        project = self._vnc_lib.project_read(fq_name=['default-domain',
+                                                      'default-project'])
+        project.set_vxlan_routing(True)
+        self._vnc_lib.project_update(project)
+        mock_zk = self._api_server._db_conn._zk_db
+
+        lr1 = LogicalRouter('router-delboth-%s' % self.id(), project)
+        lr1.set_vxlan_network_identifier('5043')
+        lr1.set_logical_router_type('vxlan-routing')
+        lr1_uuid = self._vnc_lib.logical_router_create(lr1)
+
+        lr2 = LogicalRouter('router-delboth-%s-2' % self.id(), project)
+        lr2.set_vxlan_network_identifier('5043')
+        lr2.set_logical_router_type('vxlan-routing')
+        lr2_uuid = self._vnc_lib.logical_router_create(lr2)
+
+        int_vn_name_lr1 = get_lr_internal_vn_name(lr1_uuid)
+        int_vn_name_lr2 = get_lr_internal_vn_name(lr2_uuid)
+
+        # Delete both
+        self._vnc_lib.logical_router_delete(id=lr2_uuid)
+        self._vnc_lib.logical_router_delete(id=lr1_uuid)
+
+        # Both internal VNs should be gone
+        with ExpectedException(NoIdError):
+            self._vnc_lib.fq_name_to_id(
+                'virtual-network',
+                ['default-domain', 'default-project', int_vn_name_lr1])
+        with ExpectedException(NoIdError):
+            self._vnc_lib.fq_name_to_id(
+                'virtual-network',
+                ['default-domain', 'default-project', int_vn_name_lr2])
+
+        # ZK VNI should be freed (not owned by either)
+        zk_owner = mock_zk.get_vn_from_id(5043)
+        if zk_owner is not None:
+            self.assertNotIn(int_vn_name_lr1, zk_owner)
+            self.assertNotIn(int_vn_name_lr2, zk_owner)

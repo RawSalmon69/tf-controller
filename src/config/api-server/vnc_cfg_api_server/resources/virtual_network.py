@@ -469,9 +469,23 @@ class VirtualNetworkServer(ResourceMixin, VirtualNetwork):
                 vxlan_fq_name = ':'.join(obj_dict['fq_name']) + '_vxlan'
                 cls.vnc_zk_client.alloc_vxlan_id(vxlan_fq_name, int(vxlan_id))
             except ResourceExistsError:
-                msg = ("Cannot set VXLAN_ID: %s, it has already been set" %
-                       vxlan_id)
-                return False, (400, msg)
+                # Allow LR internal VNs to share the same VNI — required
+                # for HA/ECMP EVPN Type 5 where multiple LRs each need
+                # their own internal VN in the same L3 routing domain.
+                # The ZK entry stays owned by the first VN; the second
+                # VN exists in DB without a ZK allocation (VNI→VTEP
+                # mapping comes from BGP/EVPN, not ZK).
+                _LR_INTERNAL_VN_MARKER = '__contrail_lr_internal_vn_'
+                existing_owner = cls.vnc_zk_client.get_vn_from_id(
+                    int(vxlan_id))
+                new_vn_name = obj_dict['fq_name'][-1] if obj_dict.get(
+                    'fq_name') else ''
+                if not (existing_owner and
+                        _LR_INTERNAL_VN_MARKER in existing_owner and
+                        _LR_INTERNAL_VN_MARKER in new_vn_name):
+                    msg = ("Cannot set VXLAN_ID: %s, it has already been "
+                           "set" % vxlan_id)
+                    return False, (400, msg)
 
             def undo_vxlan_id():
                 cls.vnc_zk_client.free_vxlan_id(
